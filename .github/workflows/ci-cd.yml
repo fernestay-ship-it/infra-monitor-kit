@@ -1,0 +1,137 @@
+name: CI/CD Pipeline - infra-monitor-kit
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  # 1. Construcción y pruebas dentro del contenedor
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Construir etapa de pruebas
+        run: docker build --target test -t infra-monitor-kit:test .
+
+      - name: Ejecutar pruebas unitarias en el contenedor
+        run: docker run --rm infra-monitor-kit:test
+
+  # 2. Snyk (Dependencias + Código fuente)
+  snyk-security:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Instalar Snyk CLI
+        run: npm install -g snyk
+
+      - name: Snyk - Análisis de dependencias (SCA)
+        run: snyk test --severity-threshold=high
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+      - name: Snyk - Análisis de código (SAST)
+        run: snyk code test --severity-threshold=high
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+  # 3. GitHub Advanced Security (CodeQL)
+  codeql-analysis:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Inicializar CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+
+      - name: Ejecutar análisis CodeQL
+        uses: github/codeql-action/analyze@v3
+
+  # 4. Docker Scout (Análisis de vulnerabilidades en la imagen)
+  docker-scout:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Construir imagen de producción
+        run: docker build --target production -t ${{ secrets.DOCKERHUB_USERNAME }}/infra-monitor-kit:scan .
+
+      - name: Login en Docker Hub (requerido por Docker Scout)
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Analizar imagen con Docker Scout
+        uses: docker/scout-action@v1
+        with:
+          command: cves
+          image: ${{ secrets.DOCKERHUB_USERNAME }}/infra-monitor-kit:scan
+          only-severities: critical,high
+          exit-code: true
+
+  # 5. SonarCloud (Solo en Pull Requests hacia main)
+  sonarcloud:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout completo para SonarCloud
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Análisis estático con SonarCloud
+        uses: SonarSource/sonarcloud-github-action@master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  # 6. Publicación en Docker Hub (solo si pasan pruebas y seguridad, y solo en push a develop)
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-and-test, snyk-security, codeql-analysis, docker-scout]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Login en Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Construir y publicar imagen con etiquetas
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: production
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/infra-monitor-kit:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/infra-monitor-kit:develop
+            ${{ secrets.DOCKERHUB_USERNAME }}/infra-monitor-kit:${{ github.sha }}
